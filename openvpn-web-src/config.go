@@ -22,6 +22,7 @@ type SysBeseConfig struct {
 	MaxDuplicateLogin    int    `json:"max_duplicate_login" mapstructure:"max_duplicate_login"`
 	HistoryMaxDays       int    `json:"history_max_days" mapstructure:"history_max_days"`
 	ValidateClientConfig bool   `json:"validate_client_config" mapstructure:"validate_client_config"`
+	AuthUserPass         bool   `json:"auth_user_pass" mapstructure:"auth_user_pass"`
 }
 
 type SysLdapConfig struct {
@@ -115,11 +116,14 @@ func initConfig() {
 	viper.SetDefault("system.base.auto_update_ovpn_config", true)
 	viper.SetDefault("system.base.max_duplicate_login", 0)
 	viper.SetDefault("system.base.validate_client_config", false)
+	viper.SetDefault("system.base.auth_user_pass", true) // 是否要求客户端账号密码（false=免密，仅证书）
 	viper.SetDefault("system.base.history_max_days", 90)
 	viper.SetDefault("system.base.nft_table_name", "openvpn-nft")
 	viper.SetDefault("system.base.server_addr", "")
 	viper.SetDefault("system.base.init_done", false)
 	viper.SetDefault("system.ldap.ldap_auth", false)
+	// 安全：LDAP TLS 默认校验证书；仅内网自签等场景才显式设 true
+	viper.SetDefault("system.ldap.tls_insecure", false)
 	viper.SetDefault("system.ldap.ldap_url", "ldap://example.org:389")
 	viper.SetDefault("system.ldap.ldap_base_dn", "dc=example,dc=org")
 	viper.SetDefault("system.ldap.ldap_user_attribute", "uid")
@@ -195,6 +199,14 @@ func initConfig() {
 		viper.WriteConfig()
 	}
 
+	// 安全迁移（v1.2.0）：LDAP TLS 默认校验。老版本无条件 InsecureSkipVerify=true，
+	// 若存量配置已启用 LDAP 但没有 tls_insecure 键，显式补 true 保持旧行为不中断；
+	// 全新安装（未启用 LDAP）不写，走默认 false（校验），更安全。
+	if !viper.InConfig("system.ldap.tls_insecure") && viper.GetBool("system.ldap.ldap_auth") {
+		viper.Set("system.ldap.tls_insecure", true)
+		viper.WriteConfig()
+	}
+
 	var lastEventTime time.Time
 	viper.OnConfigChange(func(e fsnotify.Event) {
 		now := time.Now()
@@ -225,6 +237,24 @@ func upadteOvpnConfig() {
 
 			cfg.Update("openvpn."+k, fmt.Sprintf("%v", v))
 		}
+
+		// 认证开关以 .auth_mode 为唯一权威（helper 冷启动也读它），config.json 作兼容镜像。
+		// getAuthMode 在权威文件缺失时会从 server.conf 解析用户手改并迁移，避免冷启动丢设置。
+		wantAuth := getAuthMode()
+		newLines := cfg.Lines[:0]
+		for _, line := range cfg.Lines {
+			isAuth, _, body := parseAuthDirective(line)
+			if !isAuth {
+				newLines = append(newLines, line)
+				continue
+			}
+			if wantAuth {
+				newLines = append(newLines, "auth-user-pass-verify "+body)
+			} else {
+				newLines = append(newLines, "#auth-user-pass-verify "+body)
+			}
+		}
+		cfg.Lines = newLines
 
 		cfg.Set("setenv auth_api", fmt.Sprintf("http://127.0.0.1:%s/login", webPort))
 		cfg.Set("setenv ovpn_auth_api", fmt.Sprintf("http://127.0.0.1:%s/ovpn/login", webPort))

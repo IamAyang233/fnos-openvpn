@@ -49,6 +49,15 @@ export EASYRSA="$APP_BIN_DIR"
 # "no nft/iptables" 误判 → 网关模式 NAT/FORWARD 规则永远加载不上。
 export PATH="$APP_BIN_DIR:/usr/sbin:/sbin:$PATH"
 
+# v1.2.0：OpenVPN 数据通道降权目标 = 数据目录属主。
+# root 版 supervisor 把 ETC chown 成 nobody:nogroup → 降权 nobody（原行为）；
+# package 版数据目录属主是包用户 openvpn → 降权 openvpn（授权后 sudo root 启动 openvpn 时仍能读写）。
+# 从文件系统读属主而非写死，避免 sudo env_reset 清掉 TRIM_USERNAME 导致判断失效。
+OVPN_DROP_USER="$(stat -c '%U' "$OVPN_DATA" 2>/dev/null || echo nobody)"
+OVPN_DROP_GROUP="$(stat -c '%G' "$OVPN_DATA" 2>/dev/null || echo nogroup)"
+[ -z "$OVPN_DROP_USER" ] && OVPN_DROP_USER=nobody
+[ -z "$OVPN_DROP_GROUP" ] && OVPN_DROP_GROUP=nogroup
+
 init_pki() {
 	SERVER_NAME=$(jq -r '.system.base.server_name // ""' "$SYSTEM_CONFIG")
 	SERVER_CN=$(jq -r '.system.base.server_cn // ""' "$SYSTEM_CONFIG")
@@ -69,7 +78,7 @@ EOF
 	openvpn --genkey secret "$EASYRSA_PKI/tc.key"
 	# root 跑完归 nobody：supervisor 的 chown 在 init 之前执行，init 建的 pki 是 root 700，
 	# web(nobody) 读证书统计/CRL 会 permission denied（v1.0.55 降权后遗漏）。
-	chown -R nobody:nogroup "$EASYRSA_PKI" 2>/dev/null || true
+	chown -R $OVPN_DROP_USER:$OVPN_DROP_GROUP "$EASYRSA_PKI" 2>/dev/null || true
 }
 
 init_config() {
@@ -87,6 +96,28 @@ init_config() {
 	# 网关模式推送的 DNS（国内默认，避免 Google DNS 不可达导致"连上但无法上网"）
 	OVPN_DNS1=$(jq -r '.openvpn.ovpn_push_dns1 // "223.5.5.5"' "$SYSTEM_CONFIG")
 	OVPN_DNS2=$(jq -r '.openvpn.ovpn_push_dns2 // "114.114.114.114"' "$SYSTEM_CONFIG")
+	# v1.1.7：认证开关权威状态存独立文件 .auth_mode（true/false）。
+	# 不用 config.json 键——冷启动时 helper 读 config.json 时该键可能尚未写入（raw=MISSING），
+	# 且 web 与 helper 读取存在时序差，导致 NAS 重启后认证开关被恢复默认。
+	AUTH_MODE_FILE="$OVPN_DATA/.auth_mode"
+	if [ -f "$AUTH_MODE_FILE" ]; then
+		AUTH_USER_PASS="$(tr -d ' \t\r\n' <"$AUTH_MODE_FILE")"
+	else
+		# v1.1.8：无权威文件时，按当前 server.conf 的认证行解析（尊重用户在线编辑的手改）。
+		# 宽松匹配：兼容 "# auth-user-pass-verify"（# 后带空格）、"## auth"、行首空白等写法。
+		# 取第一条认证行：未注释=true，注释=false；解析不到才回退 config.json。
+		auth_line=$(grep -m1 -E '^[[:space:]]*[#;]*[[:space:]]*auth-user-pass-verify' "$OVPN_DATA/server.conf" 2>/dev/null || true)
+		# 去掉行首空白后判断首字符：#/; 表示注释
+		auth_trim="${auth_line#"${auth_line%%[![:space:]]*}"}"
+		case "$auth_trim" in
+			\#*|\;*) AUTH_USER_PASS="false" ;;
+			*) AUTH_USER_PASS="true" ;;
+		esac
+		[ -z "$auth_line" ] && AUTH_USER_PASS=$(jq -r '.system.base.auth_user_pass // "true"' "$SYSTEM_CONFIG")
+		printf '%s' "$AUTH_USER_PASS" >"$AUTH_MODE_FILE" 2>/dev/null || true
+		chown $OVPN_DROP_USER:$OVPN_DROP_GROUP "$AUTH_MODE_FILE" 2>/dev/null || true
+	fi
+	[ "$AUTH_USER_PASS" != "false" ] && AUTH_USER_PASS="true"
 
 	# v1.0.69：IPv6 直连监听开启 → proto 加 6 后缀（tcp6/udp6 双栈，bindv6only=0 时同时收 v4+v6）
 	if [ "$OVPN_IPV6_LISTEN" = "true" ]; then
@@ -129,7 +160,7 @@ data-ciphers AES-128-GCM
 tls-server
 tls-version-min 1.2
 tls-cipher TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256
-auth-user-pass-verify $APP_BIN_DIR/openvpn-auth via-env
+$([[ "$AUTH_USER_PASS" == "true" ]] && echo "auth-user-pass-verify $APP_BIN_DIR/openvpn-auth via-env" || echo "#auth-user-pass-verify $APP_BIN_DIR/openvpn-auth via-env")
 client-disconnect $APP_BIN_DIR/ovpn-helper.sh
 client-connect $APP_BIN_DIR/ovpn-helper.sh
 script-security 3
@@ -139,10 +170,9 @@ duplicate-cn
 client-to-client
 max-clients $OVPN_MAXCLIENTS
 management ${OVPN_MANAGEMENT/:/ }
-# 权限合规（上架要求）：root 仅用于启动期 TUN 创建/路由/nft 加载等特权准备，
-# 数据通道降权到 nobody 运行（OpenVPN 标准做法）。status 文件需预授权给 nobody。
-user nobody
-group nogroup
+# 权限合规：数据通道降权到数据目录属主（root 版=nobody，package 版=openvpn 包用户）。
+user $OVPN_DROP_USER
+group $OVPN_DROP_GROUP
 verb 2
 $([[ "$OVPN_PROTO" =~ "udp" ]] && echo "explicit-exit-notify 1")
 setenv ovpn_data ${OVPN_DATA:-/data}
@@ -198,8 +228,8 @@ ensure_server() {
 	init_config
 	# root 跑完归 nobody：server.conf 需 web(nobody) 手动编辑保存（main.go OpenFile O_TRUNC），
 	# pki 需 web 读证书统计（v1.0.55 降权后遗漏，同 init_pki）。
-	chown -R nobody:nogroup "$EASYRSA_PKI" 2>/dev/null || true
-	chown nobody:nogroup "$OVPN_DATA/server.conf" 2>/dev/null || true
+	chown -R $OVPN_DROP_USER:$OVPN_DROP_GROUP "$EASYRSA_PKI" 2>/dev/null || true
+	chown $OVPN_DROP_USER:$OVPN_DROP_GROUP "$OVPN_DATA/server.conf" 2>/dev/null || true
 }
 
 # 确保 NAT(MASQUERADE) 与 IP 转发：让 VPN 客户端流量能经服务端出公网/访问内网。
@@ -307,14 +337,27 @@ renew_cert() {
 	easyrsa --batch revoke-renewed "$SERVER_NAME"
 	easyrsa --batch --days=$1 gen-crl
 	# root 跑完归 nobody（同 genclient，见上）
-	chown -R nobody:nogroup "$EASYRSA_PKI" 2>/dev/null || true
+	chown -R $OVPN_DROP_USER:$OVPN_DROP_GROUP "$EASYRSA_PKI" 2>/dev/null || true
 }
 
 auth() {
-	if [ "$1" = "true" ]; then
-		sed -i 's/^#auth-user-pass-verify/auth-user-pass-verify/' "$OVPN_DATA/server.conf"
+	local want="$1"
+	# 宽松匹配：兼容 "# auth-user-pass-verify"（# 后有空格）、"##auth"、行首空白。
+	if [ "$want" = "true" ]; then
+		sed -i -E 's/^[[:space:]]*[#;]+[[:space:]]*auth-user-pass-verify/auth-user-pass-verify/' "$OVPN_DATA/server.conf"
 	else
-		sed -i 's/^auth-user-pass-verify/#&/' "$OVPN_DATA/server.conf"
+		sed -i -E 's/^([[:space:]]*)auth-user-pass-verify/\1#auth-user-pass-verify/' "$OVPN_DATA/server.conf"
+	fi
+	# v1.1.7：权威状态写独立文件 .auth_mode（冷启动无时序问题），同时兼容写 config.json。
+	printf '%s' "$([ "$want" = "true" ] && echo true || echo false)" >"$OVPN_DATA/.auth_mode" 2>/dev/null || true
+	chown $OVPN_DROP_USER:$OVPN_DROP_GROUP "$OVPN_DATA/.auth_mode" 2>/dev/null || true
+	if [ -f "$SYSTEM_CONFIG" ]; then
+		local tmp="${SYSTEM_CONFIG}.authfix"
+		jq --argjson v "$([ "$want" = "true" ] && echo true || echo false)" \
+			'.system.base.auth_user_pass = $v' "$SYSTEM_CONFIG" >"$tmp" 2>/dev/null \
+			&& mv -f "$tmp" "$SYSTEM_CONFIG" \
+			&& chown nobody:nogroup "$SYSTEM_CONFIG" 2>/dev/null \
+			&& chmod 600 "$SYSTEM_CONFIG" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 	fi
 }
 
@@ -351,6 +394,11 @@ getsubnet() {
 
 genclient() {
 	SERVER_NAME=$(jq -r '.system.base.server_name // ""' "$SYSTEM_CONFIG")
+	# 宽松判断服务端认证行是否启用（兼容 "# auth-user-pass-verify" 带空格写法）
+	local _auth_line _auth_trim
+	_auth_line=$(grep -m1 -E '^[[:space:]]*[#;]*[[:space:]]*auth-user-pass-verify' "$OVPN_DATA/server.conf" 2>/dev/null || true)
+	_auth_trim="${_auth_line#"${_auth_line%%[![:space:]]*}"}"
+	case "$_auth_trim" in \#*|\;*) CLIENT_AUTH_LINE='#auth-user-pass' ;; *) CLIENT_AUTH_LINE='auth-user-pass' ;; esac
 	OVPN_PROTO=$(jq -r '.openvpn.ovpn_proto // "udp"' "$SYSTEM_CONFIG")
 	OVPN_PORT=$(jq -r '.openvpn.ovpn_port // "1194"' "$SYSTEM_CONFIG")
 	OVPN_IPV6=$(jq -r '.openvpn.ovpn_ipv6 // "false"' "$SYSTEM_CONFIG")
@@ -390,7 +438,7 @@ persist-tun
 remote-cert-tls server
 verify-x509-name $SERVER_NAME name
 auth SHA256
-$(grep -q '^auth-user-pass-verify' "$OVPN_DATA/server.conf" && echo 'auth-user-pass' || echo '#auth-user-pass')
+$CLIENT_AUTH_LINE
 cipher AES-128-GCM
 tls-client
 tls-version-min 1.2
@@ -425,8 +473,8 @@ EOF
     # root 跑完证书操作后归 nobody：web 后端以 nobody 降权运行，要读 pki
     # 统计证书/CRL（main.go 证书列表、添加客户端后刷新）。不 chown 则产物 root 700，
     # nobody 读不到 → 添加客户端后列表加载 permission denied（v1.0.55 降权后 bug）。
-    chown -R nobody:nogroup "$EASYRSA_PKI" 2>/dev/null || true
-    chown nobody:nogroup "$OVPN_DATA/clients/$1.ovpn" 2>/dev/null || true
+    chown -R $OVPN_DROP_USER:$OVPN_DROP_GROUP "$EASYRSA_PKI" 2>/dev/null || true
+    chown $OVPN_DROP_USER:$OVPN_DROP_GROUP "$OVPN_DATA/clients/$1.ovpn" 2>/dev/null || true
 }
 
 # ---- 以下为 openvpn 脚本钩子（client-connect / client-disconnect / learn-address）----
@@ -600,8 +648,58 @@ check_config() {
 	grep -q "^learn-address" "$config" || echo "learn-address $APP_BIN_DIR/ovpn-helper.sh" >>"$config"
 }
 
+# v1.2.0：特权状态自检。供 Web /ovpn/privilege 接口调用，判断 VPN 通道所需特权是否就绪。
+# 输出：第一行 READY 或 NOTREADY:<原因代码>，随后 key=value 明细。稳定格式便于 Go 解析。
+check_privilege() {
+	local euid reasons=""
+	euid="$(id -u 2>/dev/null || echo 999)"
+	# 1) TUN 设备节点（只检查存在与字符设备类型；不 open —— fnOS 上 open /dev/net/tun 可能挂起）
+	if [ ! -c /dev/net/tun ]; then
+		reasons="${reasons}tun_missing,"
+	elif [ "$euid" != "0" ]; then
+		# 非 root 时能否open取决于授权后的能力，这里不实际探测，交由 nft 权限间接反映
+		:
+	fi
+	# 2) nft / iptables（列出规则不需要真的改，能列说明有权限）
+	if command -v nft >/dev/null 2>&1; then
+		nft list tables >/dev/null 2>&1 || reasons="${reasons}nft_denied,"
+	else
+		reasons="${reasons}nft_missing,"
+	fi
+	if command -v iptables >/dev/null 2>&1; then
+		iptables -L -n -t nat >/dev/null 2>&1 || reasons="${reasons}iptables_denied,"
+	fi
+	# 3) 数据目录可写
+	[ -w "$OVPN_DATA" ] || reasons="${reasons}data_readonly,"
+	if [ -n "$reasons" ]; then
+		echo "NOTREADY:${reasons%,}"
+	else
+		echo "READY"
+	fi
+	echo "euid=$euid"
+	echo "user=$(id -un 2>/dev/null)"
+	echo "tun=$([ -c /dev/net/tun ] && echo yes || echo no)"
+}
+
 # ---- 入口 ----
 case $1 in
+"check-privilege")
+	check_privilege
+	exit 0
+	;;
+# v1.2.0：package 普通版未授权时的降级入口——只做纯文件操作，不碰 nft/iptables/TUN。
+"init_config_only")
+	init_config
+	check_config
+	exit 0
+	;;
+"init_no_nat")
+	mkdir -p "$OVPN_DATA/ccd"
+	init_pki
+	init_config
+	check_config
+	exit 0
+	;;
 "init")
 	mkdir -p "$OVPN_DATA/ccd"
 	init_pki
@@ -654,7 +752,7 @@ case $1 in
 	# v1.0.94: 清理残留 req（easyrsa 吊销不删 reqs/<name>.req，残留会导致
 	# 同名客户端重建时 build-client-full 报 "Request file already exists" 直接 abort）
 	rm -f "${EASYRSA_PKI}/reqs/$2.req"
-	chown -R nobody:nogroup "${OVPN_DATA}/pki" 2>/dev/null || true
+	chown -R $OVPN_DROP_USER:$OVPN_DROP_GROUP "${OVPN_DATA}/pki" 2>/dev/null || true
 	exit 0
 	;;
 "renewcert")

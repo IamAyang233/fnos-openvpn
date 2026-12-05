@@ -192,6 +192,17 @@
   .badge.off .dot { background: var(--text-3); }
   .badge.warn { background: var(--warning-soft); color: var(--warning); }
   .badge.warn .dot { background: var(--warning); }
+  .badge.danger { background: var(--danger-soft, rgba(239,68,68,.12)); color: var(--danger, #ef4444); }
+  .badge.danger .dot { background: var(--danger, #ef4444); }
+
+  /* v1.2.0：向导内的权限配置引导块 */
+  .grant-guide { margin: 14px 0 4px; padding: 12px; border: 1px solid var(--border-2); border-radius: 10px; background: var(--surface-2); }
+  .grant-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .grant-desc { color: var(--text-2); font-size: 12px; line-height: 1.6; margin: 10px 0; }
+  .grant-cmd-row { display: flex; align-items: center; gap: 8px; }
+  .grant-cmd-row code { flex: 1; min-width: 0; padding: 7px 9px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border-2); overflow-x: auto; user-select: all; }
+  .grant-hint { color: var(--text-3); font-size: 11px; line-height: 1.55; margin: 8px 0 0; }
+  .grant-link { color: var(--accent, #4f7cff); font-weight: 600; }
 
   .row-actions { display: flex; gap: 4px; }
   .row-actions .icon-btn { width: 30px; height: 30px; border-color: transparent; background: transparent; }
@@ -299,6 +310,9 @@
   .stat .ic { display: inline-flex; align-items: center; justify-content: center; }
   .nav-item.active .nav-label { font-weight: 600; }
   .card.stat .v { line-height: 1.1; }
+  .card.stat.stat-clickable { cursor: pointer; transition: border-color .15s, transform .15s; }
+  .card.stat.stat-clickable:hover { border-color: var(--accent, #4f7cff); transform: translateY(-1px); }
+  .card.stat.stat-clickable:active { transform: translateY(0); }
   .field input.input, .field select.input, .field textarea.input { max-width: 520px; }
   .preview-bar { display: none; }
 

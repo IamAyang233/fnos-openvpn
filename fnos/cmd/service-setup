@@ -53,31 +53,32 @@ service_postinst() {
     # CRITICAL: fnOS 不会自动把 ui/ 解包到 /var/apps/，必须手动建符号链接，
     # 否则桌面图标不显示、且会以新标签页打开而非内嵌窗口。
     local APP_BASE="/var/apps/${TRIM_APPNAME}"
-    if [ -d "${TRIM_APPDEST}/ui" ] && [ ! -e "${APP_BASE}/ui" ]; then
-        ln -s "${TRIM_APPDEST}/ui" "${APP_BASE}/ui"
-        install_log "Symlinked ui -> ${APP_BASE}/ui"
+    if [ "$(id -u)" = "0" ]; then
+        if [ -d "${TRIM_APPDEST}/ui" ] && [ ! -e "${APP_BASE}/ui" ]; then
+            ln -s "${TRIM_APPDEST}/ui" "${APP_BASE}/ui" 2>/dev/null && install_log "Symlinked ui -> ${APP_BASE}/ui" || true
+        fi
+        # 上架合规：root 版安装时预置 sudoers；package 版跳过，改由界面引导用户执行 grant-privilege.sh
+        gen_sudoers
+        install_log "已配置 sudoers 白名单（nobody → root 仅限 openvpn 特权命令）"
+        # 安全：锁定 bin/ 为 root:root，防止降权后的 web(nobody) 替换 sudoers 白名单脚本提权
+        chown -R root:root "${TRIM_APPDEST}/bin" 2>/dev/null || true
+        chmod -R 0755 "${TRIM_APPDEST}/bin" 2>/dev/null || true
+    else
+        install_log "普通版(package)安装：跳过 sudoers 与 ui 软链，如需 VPN 通道请在界面按引导授权或安装完整版。"
     fi
-    # 权限合规（上架要求）：Web 管理后端以 nobody 降权运行，但改子网/网关模式等操作
-    # 需要 iptables/nft（ovpn-helper.sh ensure_nat）。通过 sudoers 白名单授权 nobody
-    # 免密执行这些特权命令——仅限本应用 helper 与防火墙工具，权限面最小。
-    # v1.0.69：helper 双路径白名单——/var/apps/openvpn/bin（symlink 形式，supervisor 固定用它）
-    # 与 /vol*/@appcenter/openvpn/bin（物理路径通配）。此前只写 ${TRIM_APPDEST}/bin，
-    # 若运行时 TRIM_APPDEST 注入形式（symlink/物理）与安装时不一致 → sudoers 不匹配 →
-    # revoke 等操作报 "sudo: a password is required"。
-    gen_sudoers
-    install_log "已配置 sudoers 白名单（nobody → root 仅限 openvpn 特权命令）"
-    install_log "安装完成。打开 NAS-IP:8833 进入 Web 管理界面（默认账号 admin / admin）。"
+    install_log "安装完成，请打开应用管理界面按引导设置管理员密码。"
 }
 
 # 生成/重建 sudoers 白名单（安装与升级共用，v1.0.69）
 gen_sudoers() {
+    [ "$(id -u)" = "0" ] || { install_log "非 root 身份，跳过 sudoers 生成。"; return 0; }
     local SUDOERS="/etc/sudoers.d/${TRIM_APPNAME}"
     {
         echo "# openvpn: Web 后端(nobody) 特权操作白名单"
         echo "nobody ALL=(root) NOPASSWD: /var/apps/openvpn/target/bin/ovpn-helper.sh, /vol*/@appcenter/openvpn/bin/ovpn-helper.sh"
         echo "nobody ALL=(root) NOPASSWD: /usr/sbin/iptables, /usr/sbin/iptables-legacy, /usr/sbin/iptables-nft, /usr/sbin/ip6tables, /usr/sbin/ip6tables-legacy, /usr/sbin/ip6tables-nft, /usr/sbin/nft"
-        # chown：web(nobody) 在 revoke/gen-crl 后把 root 写的 pki 归 nobody（helper 内部已处理 genclient）
-        echo "nobody ALL=(root) NOPASSWD: /usr/bin/chown, /bin/chown"
+        # 安全：不授权通用 chown/stat（可被滥用于改 /etc/shadow 属主）。
+        # pki/证书文件的属主修复统一由 ovpn-helper.sh 内部以 root 完成。
     } > "${SUDOERS}"
     chmod 440 "${SUDOERS}" 2>/dev/null || true
 }
@@ -85,13 +86,17 @@ gen_sudoers() {
 service_postupgrade() {
     # 升级后重新建立 ui/ 符号链接（app.tgz 重新解包会重置目标目录）
     local APP_BASE="/var/apps/${TRIM_APPNAME}"
-    if [ -d "${TRIM_APPDEST}/ui" ] && [ ! -e "${APP_BASE}/ui" ]; then
-        ln -s "${TRIM_APPDEST}/ui" "${APP_BASE}/ui"
-        install_log "Symlinked ui -> ${APP_BASE}/ui"
+    if [ "$(id -u)" = "0" ]; then
+        if [ -d "${TRIM_APPDEST}/ui" ] && [ ! -e "${APP_BASE}/ui" ]; then
+            ln -s "${TRIM_APPDEST}/ui" "${APP_BASE}/ui" 2>/dev/null || true
+        fi
+        # v1.0.69：升级后重建 sudoers（旧安装可能只有单路径，revoke 报 password required）
+        gen_sudoers
+        # 升级重新解包会重置 bin 属主，重新锁定为 root:root
+        chown -R root:root "${TRIM_APPDEST}/bin" 2>/dev/null || true
+        chmod -R 0755 "${TRIM_APPDEST}/bin" 2>/dev/null || true
+        install_log "已重建 sudoers 白名单并锁定程序目录"
     fi
-    # v1.0.69：升级后重建 sudoers（旧安装可能只有单路径，revoke 报 password required）
-    gen_sudoers
-    install_log "已重建 sudoers 白名单"
 }
 
 # 启动 / 重启时确保目录与 TUN 就绪（证书与 server.conf 由 supervisor 首次启动时生成）

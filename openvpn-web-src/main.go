@@ -373,64 +373,67 @@ func isCertNotFound(msg string) bool {
 
 func (ov *ovpn) getServer() ServerData {
 	var sd ServerData
+	// FPK 版本是本地常量，不依赖管理接口——必须先赋值，避免任一管理命令失败时显示 "—"
+	sd.FpkVersion = version
 
 	data, err := ov.sendCommand("state")
-	if err != nil {
-		return sd
-	}
-
-	sateSlice := strings.Split(data, ",")
-	if len(sateSlice) >= 3 {
-		runDate, _ := strconv.ParseInt(sateSlice[0], 10, 64)
-		sd.RunDate = time.Unix(runDate, 0).Format("2006-01-02 15:04:05")
-		sd.RunUnix = runDate
-		sd.Status = sateSlice[1]
-		sd.StatusDesc = sateSlice[2]
-		sd.Address = sateSlice[3]
-	}
-
-	data, err = ov.sendCommand("load-stats")
-	if err != nil {
-		return sd
-	}
-
-	statsSlice := strings.Split(data, ",")
-	for _, v := range statsSlice {
-		statsKeySlice := strings.Split(v, "=")
-
-		switch statsKeySlice[0] {
-		case "nclients":
-			sd.Nclients = statsKeySlice[1]
-		case "bytesin":
-			in, _ := strconv.ParseFloat(statsKeySlice[1], 64)
-			sd.BytesIn = tools.FormatBytes(in)
-		case "bytesout":
-			out, _ := strconv.ParseFloat(statsKeySlice[1], 64)
-			sd.BytesOut = tools.FormatBytes(out)
-		}
-	}
-
-	data, err = ov.sendCommand("version")
-	if err != nil {
-		return sd
-	}
-
-	for _, v := range strings.Split(data, "\n") {
-		if strings.HasPrefix(v, "OpenVPN Version: ") {
-			raw := strings.TrimPrefix(v, "OpenVPN Version: ")
-			// 仅取语义化版本号，去掉编译平台/特性后缀（如 x86_64-pc-linux-gnu [SSL ...]）
-			if m := regexp.MustCompile(`\d+\.\d+\.\d+`).FindString(raw); m != "" {
-				sd.Version = m
-			} else {
-				sd.Version = raw
+	if err == nil {
+		sateSlice := strings.Split(data, ",")
+		if len(sateSlice) >= 3 {
+			runDate, _ := strconv.ParseInt(sateSlice[0], 10, 64)
+			sd.RunDate = time.Unix(runDate, 0).Format("2006-01-02 15:04:05")
+			sd.RunUnix = runDate
+			sd.Status = sateSlice[1]
+			sd.StatusDesc = sateSlice[2]
+			if len(sateSlice) >= 4 {
+				sd.Address = sateSlice[3] // 对外地址取自管理接口，未配置时为空属正常
 			}
 		}
 	}
 
-	sd.FpkVersion = version
+	data, err = ov.sendCommand("load-stats")
+	if err == nil {
+		statsSlice := strings.Split(data, ",")
+		for _, v := range statsSlice {
+			statsKeySlice := strings.Split(v, "=")
+			if len(statsKeySlice) < 2 {
+				continue
+			}
+			switch statsKeySlice[0] {
+			case "nclients":
+				sd.Nclients = statsKeySlice[1]
+			case "bytesin":
+				in, _ := strconv.ParseFloat(statsKeySlice[1], 64)
+				sd.BytesIn = tools.FormatBytes(in)
+			case "bytesout":
+				out, _ := strconv.ParseFloat(statsKeySlice[1], 64)
+				sd.BytesOut = tools.FormatBytes(out)
+			}
+		}
+	}
+
+	data, err = ov.sendCommand("version")
+	if err == nil {
+		// 不同 OpenVPN 版本/权限环境下 management "version" 返回格式可能不同：
+		// 优先按 "OpenVPN Version: " 前缀取，取不到则在整段返回里直接找 x.y.z。
+		versionRe := regexp.MustCompile(`\d+\.\d+\.\d+`)
+		for _, v := range strings.Split(data, "\n") {
+			if strings.HasPrefix(v, "OpenVPN Version: ") {
+				raw := strings.TrimPrefix(v, "OpenVPN Version: ")
+				if m := versionRe.FindString(raw); m != "" {
+					sd.Version = m
+				} else {
+					sd.Version = strings.TrimSpace(raw)
+				}
+				break
+			}
+		}
+		if sd.Version == "" {
+			sd.Version = versionRe.FindString(data)
+		}
+	}
 
 	return sd
-
 }
 
 func (ov *ovpn) killClient(cid string) (bool, error) {
@@ -801,6 +804,61 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+
+	// v1.1.5：启动时按 config.json 修正一次 server.conf 的认证开关等受控项。
+	// supervisor 的 ensure_server 可能用的是旧版 helper（无条件写 auth-user-pass-verify），
+	// 这里以 config.json 为唯一真相源覆盖，保证重启后用户设置不丢失。
+	upadteOvpnConfig()
+
+	// v1.1.7：认证开关巡检——supervisor 的 ensure_server 可能在 web 修正之后再跑一次，
+	// 覆盖 server.conf 的 auth 行。每 20s 以 .auth_mode 为权威校正一次并发 SIGHUP，
+	// 保证 NAS 冷启动后无需人工干预也能保持用户的认证设置。
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			wantAuth := getAuthMode()
+			confPath := filepath.Join(ovData, "server.conf")
+			raw, err := os.ReadFile(confPath)
+			if err != nil {
+				continue
+			}
+			body := ""
+			authLine := ""
+			for _, line := range strings.Split(string(raw), "\n") {
+				if isAuth, _, b := parseAuthDirective(line); isAuth {
+					body = b
+					authLine = line
+					break
+				}
+			}
+			wantLine := "#auth-user-pass-verify " + body
+			if wantAuth {
+				wantLine = "auth-user-pass-verify " + body
+			}
+			// 语义一致即跳过（用解析出的启用状态比对，而非字符串——兼容 "# auth..." 带空格写法）
+			if authLine == "" {
+				continue
+			}
+			_, enabled, _ := parseAuthDirective(authLine)
+			if enabled == wantAuth {
+				continue
+			}
+			// 状态不一致：修正 + 通知 openvpn 重载
+			var sb strings.Builder
+			for _, line := range strings.Split(string(raw), "\n") {
+				if isAuth, _, _ := parseAuthDirective(line); isAuth {
+					sb.WriteString(wantLine)
+				} else {
+					sb.WriteString(line)
+				}
+				sb.WriteString("\n")
+			}
+			if err := os.WriteFile(confPath, []byte(sb.String()), 0600); err == nil {
+				_, _ = ov.sendCommand("signal SIGHUP")
+			}
+		}
+	}()
 
 	c := cron.New()
 	c.AddFunc("@daily", func() {
@@ -1478,17 +1536,37 @@ func main() {
 					if v == "true" {
 						msg = "启用"
 					}
-					cmd := privExec(ovpnHelper, "auth", v)
-					if out, err := cmd.CombinedOutput(); err != nil {
-						if len(out) == 0 {
-							out = []byte(err.Error())
-						}
-						logger.Error(context.Background(), string(out))
-						c.JSON(http.StatusInternalServerError, gin.H{"message": fmt.Sprintf("%s用户认证失败", msg)})
-					} else {
-						ov.sendCommand("signal SIGHUP")
-						c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("%s用户认证成功", msg)})
+					// v1.1.8：统一走 setAuthMode（.auth_mode + config.json 镜像），收敛写入路径。
+					want := v == "true"
+					setAuthMode(want)
+
+					confPath := filepath.Join(ovData, "server.conf")
+					raw, rerr := os.ReadFile(confPath)
+					if rerr != nil {
+						c.JSON(http.StatusInternalServerError, gin.H{"message": "读取 server.conf 失败: " + rerr.Error()})
+						return
 					}
+					var sb strings.Builder
+					for _, line := range strings.Split(string(raw), "\n") {
+						if isAuth, _, body := parseAuthDirective(line); isAuth {
+							if want {
+								sb.WriteString("auth-user-pass-verify " + body)
+							} else {
+								sb.WriteString("#auth-user-pass-verify " + body)
+							}
+						} else {
+							sb.WriteString(line)
+						}
+						sb.WriteString("\n")
+					}
+					if werr := os.WriteFile(confPath, []byte(sb.String()), 0600); werr != nil {
+						c.JSON(http.StatusInternalServerError, gin.H{"message": "写 server.conf 失败: " + werr.Error()})
+						return
+					}
+
+					// 通知 openvpn 重载；失败不影响保存（下次重启会按 config.json 重建）
+					_, _ = ov.sendCommand("signal SIGHUP")
+					c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("%s用户认证成功", msg)})
 				}
 			case "renewCert":
 				day := c.PostForm("day")
@@ -1559,6 +1637,16 @@ func main() {
 					c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 					return
 				}
+				file.Close()
+
+				// v1.1.8：在线编辑是用户关闭「客户端密码验证」的实际路径（本应用无独立开关 UI）。
+				// 保存后从新 server.conf 解析认证行状态，反向同步到 .auth_mode + config.json，
+				// 否则 20s 巡检会用旧权威值把用户手改的注释行改回去，表现为「重启后被重置」。
+				if auth, ok := authModeFromConf(); ok {
+					setAuthMode(auth)
+				}
+				// 让本次编辑的认证状态立即生效（含 SIGHUP），无需手动点重启服务。
+				_, _ = ov.sendCommand("signal SIGHUP")
 
 				c.JSON(http.StatusOK, gin.H{"message": "配置更新成功"})
 			default:
@@ -1579,6 +1667,37 @@ func main() {
 				return
 			}
 			c.JSON(http.StatusOK, gin.H{"code": http.StatusOK})
+		})
+
+		// v1.2.0：特权状态接口。直接执行 helper 的 check-privilege（不加 sudo）——
+		// 它按当前进程身份报告真实权限：root 版 web 虽降权 nobody，但 supervisor 已用 root
+		// 准备好 TUN/nft，这里用 sudo -n 复核授权后的真实能力；package 版未授权时 sudo -n 失败，
+		// 退回直接执行拿到 NOTREADY 原因。两种路径都返回稳定 JSON 供前端显示。
+		ovpn.GET("/privilege", func(c *gin.Context) {
+			runCheck := func() (string, error) {
+				out, err := privExec(ovpnHelper, "check-privilege").CombinedOutput()
+				return strings.TrimSpace(string(out)), err
+			}
+			out, err := runCheck()
+			// sudo -n 失败（未授权）时，用非 sudo 再跑一次拿明细原因
+			if err != nil && os.Geteuid() != 0 {
+				out2, _ := exec.Command(ovpnHelper, "check-privilege").CombinedOutput()
+				if strings.TrimSpace(string(out2)) != "" {
+					out, err = strings.TrimSpace(string(out2)), nil
+				}
+			}
+			ready := strings.HasPrefix(out, "READY")
+			reason := ""
+			if strings.HasPrefix(out, "NOTREADY:") {
+				reason = strings.TrimPrefix(strings.Split(out, "\n")[0], "NOTREADY:")
+			}
+			mode := "package"
+			if os.Geteuid() == 0 {
+				mode = "root"
+			} else if ready {
+				mode = "authorized"
+			}
+			c.JSON(http.StatusOK, gin.H{"ready": ready, "mode": mode, "reason": reason, "raw": out})
 		})
 
 		ovpn.GET("/firewall", FirewallHandler)
@@ -1627,12 +1746,9 @@ func main() {
 
 			gid := c.Param("id")
 
-			cmd := exec.Command("egrep", "^auth-user-pass-verify", filepath.Join(ovData, "server.conf"))
-			if err := cmd.Run(); err != nil {
-				auth = false
-			} else {
-				auth = true
-			}
+			// 与服务端统一读 .auth_mode 权威源（v1.1.8）：避免 config.json 镜像未同步时
+			// 客户端配置与服务端实际认证行为不一致。
+			auth = getAuthMode()
 
 			users := g.GetUsers(gid)
 			// 累计流量 = 历史会话汇总 + 当前在线会话实时值（下线后不归零）
@@ -2688,14 +2804,9 @@ func main() {
 				content = strings.ReplaceAll(content, challengeLine+"\n", "")
 			}
 
-			cfg, err := initOvpnConfig()
-			if err != nil {
-				logger.Error(context.Background(), err.Error())
-				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-				return
-			}
-
-			if cfg.Get("auth-user-pass-verify") != "" {
+			// v1.1.8：与服务端统一读 .auth_mode 权威源，避免 config.json 镜像未同步时
+			// 客户端 .ovpn 的 auth-user-pass 注释状态与服务端实际认证行为不一致。
+			if getAuthMode() {
 				if strings.Contains(content, "#auth-user-pass") {
 					content = strings.ReplaceAll(content, "#auth-user-pass", "auth-user-pass")
 				}

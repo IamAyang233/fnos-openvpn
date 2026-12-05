@@ -3,6 +3,13 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 FNOS_DIR="${FNOS_DIR:-$SCRIPT_DIR/fnos}"
+# 变体：package(普通版, run-as=package, 可上架) / root(root 完整版, 单独分发)。
+# 默认 package；可用环境变量 VARIANT=root 覆盖。两版共用 appname/数据目录，覆盖切换不并存。
+VARIANT="${VARIANT:-package}"
+case "$VARIANT" in
+    package|root) ;;
+    *) echo "[ERROR] VARIANT 只能是 package 或 root，当前: $VARIANT" >&2; exit 1 ;;
+esac
 # 归一化为绝对路径：否则传入相对 FNOS_DIR 时，BIN_OUT 也变相对，
 # 而 go build 在 (cd openvpn-web-src && ...) 子shell 内用 -o 写相对路径会落错目录
 # （落到 openvpn-web-src/fnos_xxx/...），后续校验找不到产物而误报“不是 ELF”。
@@ -344,15 +351,28 @@ cp "$FNOS_DIR"/ICON*.PNG "$PKG_DIR/" 2>/dev/null || true
 # 桌面入口 ui 已打进 app.tgz 的 app/ui/，fpk 顶层不再放 ui 目录
 # （顶层 ui/ 不会被 fnOS 识别为入口，详见上方 app.tgz 段落）
 cp "$FNOS_DIR/manifest" "$PKG_DIR/manifest"
-# 统一用 python 写 checksum（避免 sed -i.tmp 在部分环境残留 manifest.tmp 进包）
-"$PY_CMD" - "$(winpath "$PKG_DIR")" "$CHECKSUM" << 'PY_MF'
-import os, re, sys
-pkg_dir, checksum = sys.argv[1], sys.argv[2]
+# 统一用 python 写 checksum + 按变体改写 privilege/display_name（避免 sed -i.tmp 残留 manifest.tmp 进包）
+"$PY_CMD" - "$(winpath "$PKG_DIR")" "$CHECKSUM" "$VARIANT" << 'PY_MF'
+import os, re, sys, json
+pkg_dir, checksum, variant = sys.argv[1], sys.argv[2], sys.argv[3]
 mf = os.path.join(pkg_dir, 'manifest')
 content = open(mf, encoding='utf-8').read()
 content = re.sub(r'(?m)^checksum\s*=.*$', f'checksum        = {checksum}', content)
+if variant == 'root':
+    # 完整版：显示名加后缀便于区分；privilege 用 root。
+    content = re.sub(r'(?m)^(display_name\s*=\s*)(.*)$',
+                     lambda m: m.group(1) + m.group(2).strip() + '（完整版）', content)
+    privilege = {"defaults": {"run-as": "root"}}
+else:
+    # 普通版：run-as=package + 显式包名用户，privilege 写进包内 config/。
+    privilege = {"defaults": {"run-as": "package"}, "username": "openvpn", "groupname": "openvpn"}
 open(mf, 'w', encoding='utf-8', newline='\n').write(content)
-print('[python] checksum written')
+priv_path = os.path.join(pkg_dir, 'config', 'privilege')
+os.makedirs(os.path.dirname(priv_path), exist_ok=True)
+with open(priv_path, 'w', encoding='utf-8', newline='\n') as f:
+    json.dump(privilege, f, ensure_ascii=False, indent=4)
+    f.write('\n')
+print(f'[python] checksum + privilege({variant}) + display_name written')
 PY_MF
 # 清理 sed 可能残留的临时文件
 rm -f "$PKG_DIR/manifest.tmp" 2>/dev/null || true
@@ -367,8 +387,12 @@ for f in os.listdir(pkg_dir):
 PY_CLEAN
 
 # 4. Package
-FPK_NAME="${APPNAME}_${VERSION}_${PLATFORM:-x86}.fpk"
-info "打包 -> $FPK_NAME ..."
+if [ "$VARIANT" = "root" ]; then
+    FPK_NAME="openvpn-root_${VERSION}_${PLATFORM:-x86}.fpk"
+else
+    FPK_NAME="${APPNAME}_${VERSION}_${PLATFORM:-x86}.fpk"
+fi
+info "打包 [$VARIANT] -> $FPK_NAME ..."
 cd "$PKG_DIR"
 if [ "$PKG_BACKEND" = "tar" ]; then
     # GNU tar 打包 fpk：保持与历史可安装版本完全一致的归档结构。

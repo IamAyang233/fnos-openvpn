@@ -115,6 +115,23 @@
     toastTimer = setTimeout(function () { t.classList.remove('show'); }, 1800);
   }
 
+  /* v1.2.0：复制文本到剪贴板（现代 API 优先，失败回退 execCommand） */
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select();
+        var ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        ok ? resolve() : reject(new Error('copy failed'));
+      } catch (e) { reject(e); }
+    });
+  }
+
   /* ---------- 主题 ---------- */
   var html = document.documentElement;
   var themeBtn = $('themeBtn'), themeIcon = $('themeIcon');
@@ -253,6 +270,35 @@
     badge.className = 'badge ' + (on ? 'on' : 'off');
     label.textContent = text || (on ? '运行中' : '已停止');
   }
+
+  /* v1.2.0：权限状态（普通版权限待配置 / root 版权限已就绪） */
+  var privState = null;
+  function applyPrivilegeUI(d) {
+    if (!d) return;
+    privState = d;
+    var ready = !!d.ready;
+    var txt = ready ? '权限已就绪' : '权限待配置';
+    // 首页「权限配置」卡片（原待更新卡位，点击弹窗引导）
+    var pb = $('permCardBadge'), pt = $('permCardText');
+    if (pb) pb.className = 'badge ' + (ready ? 'on' : 'danger');
+    if (pt) pt.textContent = txt;
+    // 权限引导弹窗徽标/文案
+    var mb = $('permBadge'), ms = $('permStatus'), md = $('permDesc'), mrow = $('permCmdRow');
+    if (mb) mb.className = 'badge ' + (ready ? 'on' : 'danger');
+    if (ms) ms.textContent = txt;
+    if (mrow) mrow.hidden = ready;
+    if (md) md.textContent = ready ? '当前权限已就绪，VPN 数据通道可正常使用，无需额外配置。' : 'VPN 数据通道需要创建 TUN 设备与配置防火墙。要启用 VPN 连接，请在 NAS 的 SSH 里执行下面的授权命令；命令仅授权本应用所需的固定操作，不会给应用完整 root。';
+    // 向导内授权引导块（同样跟随权限状态）
+    var gb = $('grantBadge'), gs = $('grantStatus'), gd = $('grantDesc'), grow = $('grantCmdRow');
+    if (gb) gb.className = 'badge ' + (ready ? 'on' : 'danger');
+    if (gs) gs.textContent = txt;
+    if (grow) grow.hidden = ready;
+    if (gd) gd.textContent = ready ? '当前权限已就绪，VPN 数据通道可正常使用，无需额外配置。' : 'VPN 数据通道需要创建 TUN 设备与配置防火墙。当前为普通版，管理界面可直接使用；要启用 VPN 连接，请按下方方式配置权限，或改用 root 完整版。';
+  }
+  function loadPrivilege(silent) {
+    request.get('/ovpn/privilege', { silent: true }).then(function (d) { applyPrivilegeUI(d); }).catch(function () {});
+  }
+
   var onlineAll = [], onlinePage = 1, ONLINE_PER_PAGE = 3;
   function renderOnline(clients) {
     onlineAll = clients || [];
@@ -314,9 +360,16 @@
       setStatus(server.Status);
       if (server.Address) $('siAddress').textContent = server.Address;
       // 版本：仅显示 OpenVPN 语义版本 + FPK 版本，去掉编译平台/特性长串
-      var ovVer = server.Version || '—';
-      var fpkVer = server.FpkVersion ? 'v' + server.FpkVersion : '—';
-      $('siVersion').textContent = 'OpenVPN ' + ovVer + ' · FPK ' + fpkVer;
+      var ovVer = (server.Version || '').trim();
+      var fpkVer = (server.FpkVersion || '').trim();
+      // 版本可能来自管理接口（偶发失败/格式差异），任一为空时只显示已知部分，
+      // 避免 "OpenVPN — · FPK —" 这种无信息量的破折号。
+      var verText;
+      if (ovVer && fpkVer) verText = 'OpenVPN ' + ovVer + ' · FPK v' + fpkVer;
+      else if (ovVer) verText = 'OpenVPN ' + ovVer;
+      else if (fpkVer) verText = 'FPK v' + fpkVer;
+      else verText = '未知';
+      $('siVersion').textContent = verText;
       // 运行时长：由服务启动时间戳实时计算（仪表盘每 5s 轮询自动刷新）
       if (typeof server.RunUnix === 'number' && server.RunUnix > 0) {
         window.__srvStart = server.RunUnix;
@@ -324,6 +377,7 @@
         if (up) up.textContent = fmtUptime(Math.floor(Date.now() / 1000) - server.RunUnix);
       }
       refreshUpdateBadge();
+      loadPrivilege(true);
     }).catch(function () {});
   }
   function fmtUptime(sec) {
@@ -1551,9 +1605,43 @@
     $('wizGen').onclick = gen;
     $('wizFinish').onclick = finish;
     $('wizClose').onclick = closeWizard;
+    // v1.2.0：授权引导——复制命令 + 重新检测（提示不阻断向导）
+    var copyBtn = $('grantCopy');
+    if (copyBtn) copyBtn.onclick = function () {
+      var cmd = $('grantCmd').textContent;
+      copyText(cmd).then(function () { toast('已复制授权命令'); }).catch(function () { toast('复制失败，请手动选中复制'); });
+    };
+    var recheckBtn = $('grantRecheck');
+    if (recheckBtn) recheckBtn.onclick = function () {
+      recheckBtn.disabled = true;
+      loadPrivilege(false);
+      setTimeout(function () { recheckBtn.disabled = false; }, 1200);
+    };
     render();
+    loadPrivilege(true);
   }
   $('wizardBtn').addEventListener('click', openWizard);
+
+  /* v1.2.0：首页「权限配置」卡片 → 弹窗引导（点击不跳转，弹窗内检测/复制/下载） */
+  function openPermModal() {
+    var m = $('permModal'); if (!m) return;
+    m.hidden = false;
+    loadPrivilege(true);
+  }
+  function closePermModal() { var m = $('permModal'); if (m) m.hidden = true; }
+  var permCard = $('permCard');
+  if (permCard) permCard.addEventListener('click', openPermModal);
+  if ($('permClose')) $('permClose').onclick = closePermModal;
+  if ($('permDone')) $('permDone').onclick = closePermModal;
+  if ($('permModal')) $('permModal').addEventListener('click', function (e) { if (e.target === this) closePermModal(); });
+  if ($('permCopy')) $('permCopy').onclick = function () {
+    copyText($('permCmd').textContent).then(function () { toast('已复制授权命令'); }).catch(function () { toast('复制失败，请手动选中复制'); });
+  };
+  if ($('permRecheck')) $('permRecheck').onclick = function () {
+    var b = $('permRecheck'); b.disabled = true;
+    loadPrivilege(false);
+    setTimeout(function () { b.disabled = false; }, 1200);
+  };
 
   /* ---------- 初始化 ---------- */
   // 先鉴权再渲染：未登录（401）立即跳登录页，避免管理界面骨架闪一下（旧 client.html 的闪烁即由此类时序引起）

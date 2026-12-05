@@ -70,6 +70,7 @@ type backupTarget struct {
 var backupTargets = []backupTarget{
 	{rel: "config.json", priv: true},
 	{rel: "server.conf", priv: true},
+	{rel: ".auth_mode", priv: true}, // v1.1.8：认证权威状态，必须随备份走，否则恢复后重启会被旧值覆盖
 	{rel: "ovpn.db", priv: true},
 	{rel: "pki", dir: true, priv: true}, // CA 私钥 / tls-crypt key 都必须 0600
 	{rel: "ccd", dir: true},
@@ -414,6 +415,22 @@ func applyRestore(emptyDir string, entries []backupManifestEntry) error {
 		return fmt.Errorf("重新读取 config.json 失败: %w", err)
 	}
 	loadConfig()
+
+	// 4) v1.1.8：旧备份（v1.1.7 及之前）不含 .auth_mode 条目。此时无论目标机是否残留旧
+	// 权威文件，都从恢复进去的 server.conf 认证行重建它，保证「恢复备份 = 回到备份时
+	// 的认证状态」。新备份自带 .auth_mode（已在上面覆盖），不做处理。
+	backupHasAuthMode := false
+	for _, e := range entries {
+		if e.Path == ".auth_mode" {
+			backupHasAuthMode = true
+			break
+		}
+	}
+	if !backupHasAuthMode {
+		if auth, ok := authModeFromConf(); ok {
+			setAuthMode(auth)
+		}
+	}
 	return nil
 }
 

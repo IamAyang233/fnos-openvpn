@@ -64,6 +64,17 @@ export SOCKET_PATH="${TRIM_APPDEST}/app.sock"
 # sudoers 白名单已同时包含 target 路径与 /vol*/@appcenter/openvpn/bin 通配。
 export OVPN_HELPER="/var/apps/openvpn/target/bin/ovpn-helper.sh"
 export GATEWAY_PREFIX="/app/openvpn"
+
+# v1.2.0 双变体：root 完整版（本进程 root，web 降权 nobody，数据属主 nobody）；
+# package 普通版（本进程即包用户 openvpn，web 不再二次降权，数据属主=包用户）。
+# 一切按当前 euid 判断，避免 sudo env_reset 清环境变量后判断失效。
+if [ "$(id -u)" = "0" ]; then
+    IS_ROOT=1
+    DATA_OWNER="nobody:nogroup"
+else
+    IS_ROOT=0
+    DATA_OWNER="$(id -un):$(id -gn)"
+fi
 mark "ENV"
 
 mkdir -p "${ETC}" "${ETC}/ccd" "${ETC}/clients"
@@ -71,13 +82,15 @@ mkdir -p "${ETC}" "${ETC}/ccd" "${ETC}/clients"
 # openvpn(nobody) 需要可写 status 文件；openvpn-auth / 钩子(nobody) 需要读取 config.json。
 # 幂等执行（每次启动都跑，防升级/重装后属主变化）。
 touch "${ETC}/openvpn-status.log" 2>/dev/null || true
-chown nobody:nogroup "${ETC}/openvpn-status.log" 2>/dev/null || true
+chown ${DATA_OWNER} "${ETC}/openvpn-status.log" 2>/dev/null || true
 # config.json 600：含 token(O-Token)/secret_key(AES 密钥)，644 会被其他系统用户读取（v1.0.61 安全审计）；
 # openvpn-auth 钩子以 nobody 运行，600(nobody owner) 即可读取。
 chmod 600 "${ETC}/config.json" 2>/dev/null || true
 # Web 后端（nobody 降权运行，上架合规）需要在 target 根目录创建统一网关 socket（app.sock），
 # 故 TRIM_APPDEST 根目录需 nobody 可写；socket 文件本身权限 0666 由 umask 控制，网关可连接。
-chown nobody:nogroup "${TRIM_APPDEST}" 2>/dev/null || true
+chown ${DATA_OWNER} "${TRIM_APPDEST}" 2>/dev/null || true
+# 安全：bin/ 的属主由 grant-privilege.sh（用户 sudo 执行）锁定为 root:root，
+# 防止应用用户替换 sudoers 白名单脚本提权。此处不再改动 bin/ 属主。
 mark "MKDIR"
 
 # 清理上一轮残留的孤儿进程。
@@ -85,6 +98,20 @@ mark "MKDIR"
 # 真正的 openvpn-web / openvpn 会变孤儿继续占用 8833 / 1194，
 # 导致新版本二进制起不来（端口被占 → 反复退出），页面还是旧版。
 # 这里在启动最早期用纯 /proc 扫描（不依赖 pkill/procps）清干净。
+# 温和终止：先 SIGTERM 给进程清理机会（保存状态/释放 socket），超时再 SIGKILL。
+# 上架合规：避免直接 kill -9 造成状态文件损坏或误杀瞬态进程。
+term_then_kill() {
+    local pid="$1"
+    [ -z "$pid" ] && return 0
+    kill -TERM "$pid" 2>/dev/null || return 0
+    local i
+    for i in 1 2 3 4 5; do
+        kill -0 "$pid" 2>/dev/null || return 0
+        sleep 0.2
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+}
+
 kill_stale() {
     local self=$$ pid cmd
     for p in /proc/[0-9]*; do
@@ -98,15 +125,15 @@ kill_stale() {
                 # 抢占 1194，使新进程反复 "Address already in use"。当前 supervisor 已在上方
                 # [ "$pid" = "$self" ] 处被排除，此处只会杀到残留的旧实例。
                 mark "KILL_STALE_SUP_${pid}"
-                kill -9 "$pid" 2>/dev/null
+                term_then_kill "$pid"
                 continue ;;
             */bin/openvpn-web*|*openvpn-web\ *|*openvpn-web)
                 mark "KILL_STALE_WEB_${pid}"
-                kill -9 "$pid" 2>/dev/null
+                term_then_kill "$pid"
                 ;;
             */bin/openvpn\ --config*)
                 mark "KILL_STALE_VPN_${pid}"
-                kill -9 "$pid" 2>/dev/null
+                term_then_kill "$pid"
                 ;;
         esac
     done
@@ -151,15 +178,21 @@ run_web() {
     # 权限合规（上架要求）：Web 管理后端以 nobody 降权运行（root 仅用于特权准备）。
     # 数据目录先归 nobody：web 要写 config.json(pki/证书/客户端配置/ovpn.db)，读取 openvpn-auth 的 token。
     # 特权操作（iptables/nft → ovpn-helper.sh）通过 service_postinst 配置的 sudoers 白名单以 root 执行。
-    chown -R nobody:nogroup "${ETC}" 2>/dev/null || true
+    chown -R ${DATA_OWNER} "${ETC}" 2>/dev/null || true
     chmod 600 "${ETC}/config.json" 2>/dev/null || true
-    # web_out.log 需 nobody 可写（重定向目标）
+    # web_out.log 需数据属主可写（重定向目标）
     touch "${ETC}/web_out.log" 2>/dev/null || true
-    chown nobody:nogroup "${ETC}/web_out.log" "${ETC}/web.pid" 2>/dev/null || true
+    chown ${DATA_OWNER} "${ETC}/web_out.log" "${ETC}/web.pid" 2>/dev/null || true
     while true; do
         mark "WEBLOOP_TICK"
         trim_log "${ETC}/web_out.log"
-        runuser -u nobody --preserve-environment -- "${APP_BIN_DIR}/openvpn-web" >>"${ETC}/web_out.log" 2>&1 &
+        if [ "$IS_ROOT" = "1" ]; then
+            # root 完整版：降权 nobody 运行 web（上架合规）
+            runuser -u nobody --preserve-environment -- "${APP_BIN_DIR}/openvpn-web" >>"${ETC}/web_out.log" 2>&1 &
+        else
+            # package 普通版：本进程已是包用户，直接运行，不再二次降权
+            "${APP_BIN_DIR}/openvpn-web" >>"${ETC}/web_out.log" 2>&1 &
+        fi
         local pid=$!
         echo "$pid" > "${ETC}/web.pid"
         local i
@@ -179,8 +212,22 @@ run_web() {
 run_vpn() {
     while true; do
         mark "VPNLOOP_TICK"
+        # v1.2.0：package 普通版未授权时没有建 TUN/改 nft 的特权，直接跑 openvpn 会
+        # 无限退出刷屏。用 sudoers 白名单内的命令探测（sudo -n true 会因 true 不在
+        # 白名单而误判未授权）——授权脚本放行的是 nft/helper。
+        if [ "$IS_ROOT" = "0" ] && ! sudo -n /usr/sbin/nft list tables >/dev/null 2>&1; then
+            mark "VPN_WAIT_PRIV"
+            sleep 20
+            continue
+        fi
         trim_log "${ETC}/vpn_out.log"
-        "${APP_BIN_DIR}/openvpn" --config "${CONF}" >"${ETC}/vpn_out.log" 2>&1 &
+        if [ "$IS_ROOT" = "1" ]; then
+            "${APP_BIN_DIR}/openvpn" --config "${CONF}" >"${ETC}/vpn_out.log" 2>&1 &
+        else
+            # package 普通版：包用户无 CAP_NET_ADMIN 建 TUN，必须经 sudo 白名单以 root 启动；
+            # openvpn 随后按 server.conf 的 user/group 行自行降权到数据通道用户。
+            sudo -n "${APP_BIN_DIR}/openvpn-start.sh" --config "${CONF}" >"${ETC}/vpn_out.log" 2>&1 &
+        fi
         local pid=$!
         echo "$pid" > "${ETC}/vpn.pid"
         local i
@@ -242,7 +289,7 @@ kill_by_port() {
                 case "$ln" in
                     socket:\["$inode"\])
                         mark "KILL_PORT_${port}_${pid}"
-                        kill -9 "$pid" 2>/dev/null
+                        term_then_kill "$pid"
                         ;;
                 esac
             done
@@ -315,15 +362,15 @@ if [ "$(jq -r '.system.base.admin_password // ""' "${ETC}/config.json" 2>/dev/nu
             echo "    请手工重置：在数据目录 ${ETC} 下创建 .resetpw 文件，内容为新密码，重启应用即可生效。"
         } >>"${ETC}/helper_out.log" 2>&1
         echo "1" > "${ETC}/.force_change_pwd" 2>/dev/null || true
-        chown nobody:nogroup "${ETC}/.force_change_pwd" 2>/dev/null || true
+        chown ${DATA_OWNER} "${ETC}/.force_change_pwd" 2>/dev/null || true
         chmod 600 "${ETC}/config.json" 2>/dev/null || true
-        chown nobody:nogroup "${ETC}/config.json" 2>/dev/null || true
+        chown ${DATA_OWNER} "${ETC}/config.json" 2>/dev/null || true
     else
         jq --arg h "${ONETIME_HASH}" '.system.base.admin_password = $h' \
             "${ETC}/config.json" > "${ETC}/config.json.fix" 2>/dev/null \
             && mv -f "${ETC}/config.json.fix" "${ETC}/config.json"
         # viper 创建的文件为 0600 且属主 nobody（web 以 nobody 运行），改后须还原
-        chown nobody:nogroup "${ETC}/config.json" 2>/dev/null || true
+        chown ${DATA_OWNER} "${ETC}/config.json" 2>/dev/null || true
         chmod 600 "${ETC}/config.json" 2>/dev/null || true
         # 记录一次性密码（仅本机日志可见），并在 UI 标记强制改密
         {
@@ -332,7 +379,7 @@ if [ "$(jq -r '.system.base.admin_password // ""' "${ETC}/config.json" 2>/dev/nu
             echo "    请登录后立即在「设置」中修改密码。"
         } >>"${ETC}/helper_out.log" 2>&1
         echo "1" > "${ETC}/.force_change_pwd" 2>/dev/null || true
-        chown nobody:nogroup "${ETC}/.force_change_pwd" 2>/dev/null || true
+        chown ${DATA_OWNER} "${ETC}/.force_change_pwd" 2>/dev/null || true
     fi
 fi
 
@@ -341,23 +388,39 @@ fi
 # 这样既保证改了 proto/port 能生效，又不会抹掉用户在 Web UI 里手写的 route 等配置。
 if [ -f "${EASYRSA_PKI}/ca.crt" ]; then
     mark "ENSURE_SERVER"
-    if ! "${APP_BIN_DIR}/ovpn-helper.sh" ensure_server >"${ETC}/helper_out.log" 2>&1; then
+    if [ "$IS_ROOT" = "1" ]; then
+        HELPER_CMD=("${APP_BIN_DIR}/ovpn-helper.sh" ensure_server)
+    elif sudo -n /usr/sbin/nft list tables >/dev/null 2>&1; then
+        HELPER_CMD=(sudo -n "${APP_BIN_DIR}/ovpn-helper.sh" ensure_server)
+    else
+        # package 未授权：ensure_server 内的 ensure_nat 会失败并杀 web loop，
+        # 降级为只生成配置（不碰内核特权），VPN 通道由 run_vpn 等待授权。
+        HELPER_CMD=("${APP_BIN_DIR}/ovpn-helper.sh" init_config_only)
+    fi
+    if ! "${HELPER_CMD[@]}" >"${ETC}/helper_out.log" 2>&1; then
         mark "REASON_ENSURESERVER_FAIL"
-        kill "${WEBLOOP}" 2>/dev/null
-        exit 1
+        [ "$IS_ROOT" = "1" ] && { kill "${WEBLOOP}" 2>/dev/null; exit 1; }
+        mark "PKG_DEGRADED_CONTINUE"
     fi
 else
     mark "INIT_PKI"
-    if ! "${APP_BIN_DIR}/ovpn-helper.sh" init >"${ETC}/helper_out.log" 2>&1; then
+    if [ "$IS_ROOT" = "1" ]; then
+        HELPER_CMD=("${APP_BIN_DIR}/ovpn-helper.sh" init)
+    elif sudo -n /usr/sbin/nft list tables >/dev/null 2>&1; then
+        HELPER_CMD=(sudo -n "${APP_BIN_DIR}/ovpn-helper.sh" init)
+    else
+        HELPER_CMD=("${APP_BIN_DIR}/ovpn-helper.sh" init_no_nat)
+    fi
+    if ! "${HELPER_CMD[@]}" >"${ETC}/helper_out.log" 2>&1; then
         mark "REASON_INIT_FAIL"
-        kill "${WEBLOOP}" 2>/dev/null
-        exit 1
+        [ "$IS_ROOT" = "1" ] && { kill "${WEBLOOP}" 2>/dev/null; exit 1; }
+        mark "PKG_DEGRADED_CONTINUE"
     fi
 fi
 # 兜底：init/ensure_server 由 root 执行，产物（pki/server.conf）归 root 700/644，
 # web(nobody) 读证书统计/写 server.conf 会 denied。helper 内部已 chown，这里再兜底一次
 # （覆盖升级/手动改数据等任何 root 写回的场景）。
-chown -R nobody:nogroup "${ETC}" 2>/dev/null || true
+chown -R ${DATA_OWNER} "${ETC}" 2>/dev/null || true
 mark "SERVERCONF_DONE"
 
 mark "BEFORE_RUNVPN"
@@ -373,8 +436,8 @@ cleanup() {
     [ -n "$wp" ] && kill "$wp" 2>/dev/null
     [ -n "$vp" ] && kill "$vp" 2>/dev/null
     sleep 2
-    [ -n "$wp" ] && kill -9 "$wp" 2>/dev/null
-    [ -n "$vp" ] && kill -9 "$vp" 2>/dev/null
+    [ -n "$wp" ] && term_then_kill "$wp"
+    [ -n "$vp" ] && term_then_kill "$vp"
     # 兜底：扫 /proc 清掉任何漏网的同名进程
     kill_stale
     # 端口模式下不建 socket；仅当 SOCKET_PATH 被显式设置时才清理
@@ -399,13 +462,13 @@ heal_stale_vpn() {
     diff=$(( now - st ))
     [ "$diff" -le 120 ] && return 0
     mark "HEAL_STALE_STATUS_${diff}s"
-    kill -9 "$vp" 2>/dev/null
+    term_then_kill "$vp"
     for p in /proc/[0-9]*; do
         pid="${p#/proc/}"
         cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null) || continue
         case "$cmd" in
             */bin/openvpn\ --config*)
-                [ "$pid" != "$vp" ] && { mark "HEAL_KILL_${pid}"; kill -9 "$pid" 2>/dev/null; }
+                [ "$pid" != "$vp" ] && { mark "HEAL_KILL_${pid}"; term_then_kill "$pid"; }
                 ;;
         esac
     done

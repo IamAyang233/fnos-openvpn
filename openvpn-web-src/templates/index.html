@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>OpenVPN 管理控制台</title>
+<title>熊猫OpenVPN 管理控制台</title>
 <link rel="stylesheet" href="static/css/index.css" />
 </head>
 <body class="boot">
@@ -49,7 +49,7 @@
   <aside class="sidebar" aria-label="主导航">
     <div class="brand">
       <span class="logo"><svg class="icon"><use href="#i-shield"/></svg></span>
-      <span class="name">OpenVPN</span>
+      <span class="name">熊猫OpenVPN</span>
     </div>
     <nav class="nav">
       <div class="nav-group">
@@ -93,7 +93,7 @@
           <div class="card stat"><div class="k"><span class="ic"><svg class="icon icon-sm"><use href="#i-upload"/></svg></span>上传流量</div><div class="v"><span id="statUpload">0</span></div></div>
           <div class="card stat"><div class="k"><span class="ic"><svg class="icon icon-sm"><use href="#i-shield"/></svg></span>服务状态</div><div class="v" style="font-size:18px;margin-top:12px;"><span class="badge" id="statStatusBadge"><span class="dot"></span><span id="statStatus">—</span></span></div></div>
           <div class="card stat"><div class="k"><span class="ic"><svg class="icon icon-sm"><use href="#i-history"/></svg></span>运行时长</div><div class="v" id="statUptime">—</div></div>
-          <div class="card stat"><div class="k"><span class="ic"><svg class="icon icon-sm"><use href="#i-refresh"/></svg></span>待更新</div><div class="v" style="color:var(--text-3);font-size:16px;margin-top:12px;">敬请期待</div></div>
+          <div class="card stat stat-clickable" id="permCard" title="查看权限配置方法"><div class="k"><span class="ic"><svg class="icon icon-sm"><use href="#i-key"/></svg></span>权限配置</div><div class="v" style="font-size:18px;margin-top:12px;"><span class="badge danger" id="permCardBadge"><span class="dot"></span><span id="permCardText">点击查看</span></span></div></div>
         </div>
 
         <div class="grid two-col" style="margin-top:16px">
@@ -140,7 +140,6 @@
       <!-- Clients -->
       <section data-panel="clients" hidden>
         <div class="section-head">
-          <h2>客户端</h2>
           <div class="spacer"></div>
           <div class="search-wrap"><svg class="icon search-ic"><use href="#i-search"/></svg><input class="input" id="clientSearch" placeholder="搜索客户端" /></div>
           <button class="btn btn-primary btn-sm" id="addClientBtn"><svg class="icon icon-sm"><use href="#i-plus"/></svg>添加客户端</button>
@@ -167,7 +166,7 @@
 
       <!-- Users -->
       <section data-panel="users" hidden>
-        <div class="section-head"><h2>用户</h2><div class="spacer"></div><button class="btn btn-primary btn-sm" id="addUserBtn"><svg class="icon icon-sm"><use href="#i-plus"/></svg>添加用户</button></div>
+        <div class="section-head"><div class="spacer"></div><button class="btn btn-primary btn-sm" id="addUserBtn"><svg class="icon icon-sm"><use href="#i-plus"/></svg>添加用户</button></div>
         <div class="card" style="padding:0;overflow:hidden">
           <div class="table-scroll">
             <table>
@@ -190,7 +189,7 @@
 
       <!-- Groups -->
       <section data-panel="groups" hidden>
-        <div class="section-head"><h2>分组</h2><div class="spacer"></div><button class="btn btn-primary btn-sm" id="addGroupBtn"><svg class="icon icon-sm"><use href="#i-plus"/></svg>添加分组</button></div>
+        <div class="section-head"><div class="spacer"></div><button class="btn btn-primary btn-sm" id="addGroupBtn"><svg class="icon icon-sm"><use href="#i-plus"/></svg>添加分组</button></div>
         <div class="card" style="padding:0;overflow:hidden">
           <div class="table-scroll">
             <table>
@@ -203,7 +202,7 @@
 
       <!-- Certs -->
       <section data-panel="certs" hidden>
-        <div class="section-head"><h2>证书</h2><div class="spacer"></div><button class="btn btn-sm" id="certManageBtn"><svg class="icon icon-sm"><use href="#i-gear"/></svg>证书管理</button></div>
+        <div class="section-head"><div class="spacer"></div><button class="btn btn-sm" id="certManageBtn"><svg class="icon icon-sm"><use href="#i-gear"/></svg>证书管理</button></div>
         <div class="grid stats">
           <div class="card stat"><div class="k">CA 证书</div><div class="v" style="font-size:16px;margin-top:10px"><span class="badge" id="certCA"><span class="dot"></span>—</span></div></div>
           <div class="card stat"><div class="k">服务端证书</div><div class="v" style="font-size:16px;margin-top:10px"><span class="badge" id="certServer"><span class="dot"></span>—</span></div></div>
@@ -222,7 +221,6 @@
 
       <!-- History -->
       <section data-panel="history" hidden>
-        <div class="section-head"><h2>连接记录</h2></div>
         <div class="card" style="padding:0;overflow:hidden">
           <div class="table-scroll">
             <table>
@@ -245,7 +243,6 @@
 
       <!-- Settings -->
       <section data-panel="settings" hidden>
-        <div class="section-head"><h2>设置</h2></div>
         <div class="card" style="max-width:680px">
           <h3>服务器</h3>
           <div class="field"><label>对外 IP 或域名</label><input class="input" id="setAddr" value="" /><div class="hint">从外网连接请填公网 IP 或域名；仅内网使用可填 NAS 内网 IP。</div></div>
@@ -417,6 +414,20 @@
         <p class="sub" style="margin:0 0 14px">默认密码为 admin，请设置一个更安全的密码。</p>
         <div class="field"><label>新密码</label><input class="input" type="password" id="wizPass1" placeholder="至少 8 位" /></div>
         <div class="field"><label>确认密码</label><input class="input" type="password" id="wizPass2" placeholder="再次输入" /></div>
+        <!-- v1.2.0：权限配置引导（普通版必看；提示不阻断，FNMB 式 SSH 命令引导） -->
+        <div class="grant-guide" id="grantGuide">
+          <div class="grant-head">
+            <span class="badge danger" id="grantBadge"><span class="dot"></span><span id="grantStatus">权限待配置</span></span>
+            <button class="btn btn-sm" id="grantRecheck" title="重新检测权限">重新检测</button>
+          </div>
+          <p class="grant-desc" id="grantDesc">VPN 数据通道需要创建 TUN 设备与配置防火墙。当前为普通版，管理界面可直接使用；要启用 VPN 连接，请按下方方式配置权限，或改用 root 完整版。</p>
+          <div class="grant-cmd-row" id="grantCmdRow">
+            <code class="mono" id="grantCmd">sudo bash /vol1/@appcenter/openvpn/bin/grant-privilege.sh</code>
+            <button class="btn btn-sm" id="grantCopy">复制</button>
+          </div>
+          <p class="grant-hint">在 NAS 的 SSH 里执行上面的命令（卷号 1 请按实际数据卷调整），完成后点「重新检测」。命令仅授权本应用所需的固定操作，不会给应用完整 root。</p>
+          <p class="grant-hint">或下载 <a href="https://github.com/IamAyang233/fnos-openvpn/releases/latest" target="_blank" rel="noopener" class="grant-link">root 完整版</a> 安装，开箱即用全部功能。</p>
+        </div>
         <div class="err" id="wizErr1"></div>
       </div>
       <div class="wpanel" data-wp="2" hidden>
@@ -518,6 +529,29 @@
     <div class="modal-foot">
       <button class="btn" id="promptCancel">取消</button>
       <button class="btn btn-primary" id="promptOk">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- 权限配置引导弹窗（点击首页「权限配置」卡片弹出） -->
+<div class="overlay" id="permModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="permTitle">
+    <div class="modal-head"><h3 id="permTitle">权限配置</h3><button class="icon-btn" aria-label="关闭" id="permClose" style="margin-left:auto"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    <div class="modal-body">
+      <div class="grant-head">
+        <span class="badge danger" id="permBadge"><span class="dot"></span><span id="permStatus">权限待配置</span></span>
+        <button class="btn btn-sm" id="permRecheck" title="重新检测权限">重新检测</button>
+      </div>
+      <p class="grant-desc" id="permDesc">VPN 数据通道需要创建 TUN 设备与配置防火墙。要启用 VPN 连接，请在 NAS 的 SSH 里执行下面的授权命令；命令仅授权本应用所需的固定操作，不会给应用完整 root。</p>
+      <div class="grant-cmd-row" id="permCmdRow">
+        <code class="mono" id="permCmd">sudo bash /vol1/@appcenter/openvpn/bin/grant-privilege.sh</code>
+        <button class="btn btn-sm" id="permCopy">复制</button>
+      </div>
+      <p class="grant-hint">卷号 1 请按实际数据卷调整；执行后点「重新检测」确认权限状态。</p>
+      <p class="grant-hint">或安装 <a href="https://github.com/IamAyang233/fnos-openvpn/releases/latest" target="_blank" rel="noopener" class="grant-link">root 完整版</a>，开箱即用全部功能。</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-primary" id="permDone">完成</button>
     </div>
   </div>
 </div>

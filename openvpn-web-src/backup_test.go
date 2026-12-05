@@ -18,6 +18,7 @@ func makeFakeData(t *testing.T) string {
 	files := map[string]string{
 		"config.json":          `{"system":{"base":{"token":"t"}}}`,
 		"server.conf":          "port 1194\nproto udp\n",
+		".auth_mode":           "false", // v1.1.8：白名单显式条目，虽是隐藏文件但必须入包
 		"ovpn.db":              "FAKE-SQLITE-DATA",
 		"pki/ca.crt":           "CA CERT",
 		"pki/private/ca.key":   "CA PRIVATE KEY",
@@ -79,11 +80,14 @@ func TestBackupRoundTrip(t *testing.T) {
 		}
 	}
 
-	// 排除项不应出现
+	// 排除项不应出现；.auth_mode 虽是隐藏文件但属白名单显式条目，必须入包。
 	for _, bad := range []string{"clients/stray.log", "web_out.log", "web.pid", "openvpn-status.log", ".ovc"} {
 		if _, err := os.Stat(filepath.Join(extract, filepath.FromSlash(bad))); !os.IsNotExist(err) {
 			t.Fatalf("excluded file leaked into backup: %s", bad)
 		}
+	}
+	if b, err := os.ReadFile(filepath.Join(extract, ".auth_mode")); err != nil || string(b) != "false" {
+		t.Fatalf(".auth_mode missing or wrong in backup: content=%q err=%v", b, err)
 	}
 }
 
@@ -101,7 +105,7 @@ func TestBackupPrivateModes(t *testing.T) {
 		if err != nil {
 			break
 		}
-		private := h.Name == "config.json" || h.Name == "server.conf" || h.Name == "ovpn.db" ||
+		private := h.Name == "config.json" || h.Name == "server.conf" || h.Name == "ovpn.db" || h.Name == ".auth_mode" ||
 			strings.HasPrefix(h.Name, "pki/") || strings.HasSuffix(h.Name, ".ovpn")
 		if private && h.Mode != 0600 {
 			t.Fatalf("private file %s mode=%o, want 0600", h.Name, h.Mode)

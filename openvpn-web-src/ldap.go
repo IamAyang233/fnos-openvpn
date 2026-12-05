@@ -25,7 +25,10 @@ type LdapConn struct {
 }
 
 func InitLdap() (*LdapConn, error) {
-	l, err := ldap.DialURL(ldapURL, ldap.DialWithTLSConfig(&tls.Config{InsecureSkipVerify: true}), ldap.DialWithDialer(&net.Dialer{
+	// 安全：默认校验证书（InsecureSkipVerify=false）。仅当管理员在 config.json
+	// 显式设置 system.ldap.tls_insecure=true（如内网自签证书）时才跳过校验。
+	tlsInsecure := viper.GetBool("system.ldap.tls_insecure")
+	l, err := ldap.DialURL(ldapURL, ldap.DialWithTLSConfig(&tls.Config{InsecureSkipVerify: tlsInsecure}), ldap.DialWithDialer(&net.Dialer{
 		Timeout: 5 * time.Second,
 	}))
 	if err != nil {
