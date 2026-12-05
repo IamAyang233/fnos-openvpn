@@ -1,12 +1,12 @@
 appname         = openvpn
 version         = 1.2.0
 display_name    = 熊猫组网
-desc            = <b>熊猫OpenVPN</b> 为飞牛私有云 (fnOS) 提供基于 OpenVPN 的 VPN 服务，让你在外网也能安全连回家庭网络，访问飞牛与内网设备。<br><br><b>功能：</b><br>- 内置 Web 管理界面：生成/下载客户端配置、证书管理、账号与 MFA、连接历史、在线编辑 server.conf、一键重启、配置备份与恢复<br>- 社区版 OpenVPN，无并发连接数限制，可创建任意数量客户端<br>- 证书由内置 easyrsa 离线生成，客户端配置导出即用<br>- Web 管理界面经统一网关 /app/openvpn 打开，不对外暴露独立端口<br>- VPN 接入端口 UDP/TCP 1194（可在设置页切换）<br>- 数据（证书 / 配置 / 数据库）持久化到应用数据卷，重装或升级不丢失<br><br><b>使用说明：</b><br>- 从外网连接需在路由器转发 UDP/TCP 1194 端口（端口转发 / DDNS / 公网 IP）<br>- 普通版安装后，请在应用内「权限配置」查看 VPN 通道的授权说明；完整版开箱即用全部功能<br>- 首次登录管理界面请设置管理员密码<br><br><b>来源与许可：</b>OpenVPN 为 GPLv2（Community Edition）。本 FPK 由 Panda（www.aykeji.cn）打包发布。<br><b>项目仓库：</b>https://github.com/IamAyang233/fnos-openvpn
+desc            = <b>熊猫OpenVPN</b> 为飞牛私有云 (fnOS) 提供基于 OpenVPN 的 VPN 服务，让你在外网也能安全连回家庭网络，访问飞牛与内网设备。<br><br><b>功能：</b><br>- 内置 Web 管理界面：生成/下载客户端配置、证书管理、账号与 MFA、连接历史、在线编辑 server.conf、一键重启、配置备份与恢复<br>- 社区版 OpenVPN，无并发连接数限制，可创建任意数量客户端<br>- 证书由内置 easyrsa 离线生成，客户端配置导出即用<br>- Web 管理界面经统一网关 /app/openvpn 打开，不对外暴露独立端口<br>- VPN 接入端口 UDP/TCP 1194（可在设置页切换）<br>- 数据（证书 / 配置 / 数据库）持久化到应用数据卷，重装或升级不丢失<br><br><b>使用说明：</b><br>- 从外网连接需在路由器转发 UDP/TCP 1194 端口（端口转发 / DDNS / 公网 IP）<br>- 普通版安装后，请在应用内「权限配置」查看 VPN 通道的授权说明；完整版开箱即用全部功能<br>- 默认管理员账号和密码均为 admin（首次登录后请立即修改）<br><br><b>来源与许可：</b>OpenVPN 为 GPLv2（Community Edition）。本 FPK 由 Panda（www.aykeji.cn）打包发布。<br><b>项目仓库：</b>https://github.com/IamAyang233/fnos-openvpn
 changelog       = 【v1.2.0】首个上架版本：熊猫OpenVPN 提供 Web 管理界面与离线证书签发，支持客户端、用户、MFA、连接记录、配置备份与恢复。普通版可在应用内按权限配置引导启用 VPN 通道；完整版开箱即用全部功能。
 platform        = x86
 source          = thirdparty
 maintainer      = Panda
-maintainer_url  = https://github.com/IamAyang233
+maintainer_url  = https://www.aykeji.cn
 distributor     = Panda
 distributor_url = https://www.aykeji.cn
 ctl_stop        = true
